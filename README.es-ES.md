@@ -79,6 +79,38 @@ pdf-downloader https://portal.example.com/docs/ --cookies-file cookies.txt
 
 # Salida JSON para scripts
 pdf-downloader https://example.com/slides/ --json
+
+# Descargar formularios públicos específicos (ejemplo real: formularios 1040 del IRS)
+pdf-downloader https://www.irs.gov/forms-instructions --include '1040' -o ./irs-1040
+
+# Descargar artículos de arXiv directamente (conserva IDs con puntos como 1706.03762.pdf)
+pdf-downloader https://arxiv.org/pdf/1706.03762 https://arxiv.org/pdf/2303.08774 -o ./articulos
+
+# Rastreo recursivo respetuoso con límite de velocidad para servidores universitarios
+pdf-downloader https://university.edu/cs101/ --depth 2 --max-pages 50 -c 2 --delay 1.5 -o ./cs101
+
+# Descarga concurrente rápida con mayor timeout y reintentos para archivos grandes
+pdf-downloader https://example.com/reports/ -c 10 --timeout 60 --retries 5 -o ./informes
+
+# Reanudar una descarga interrumpida (omite existentes por defecto) o sobrescribir todo
+pdf-downloader https://example.com/slides/ -o ./apuntes
+pdf-downloader https://example.com/slides/ -o ./apuntes --overwrite
+
+# Descargar desde varias páginas web en un solo comando
+pdf-downloader https://example.com/2025/ https://example.com/2026/ -o ./informes-anuales
+
+# Enviar cookies en línea y un User-Agent personalizado
+pdf-downloader https://intranet.example.com/docs/ --cookie "session_id=abc123" --user-agent "Mozilla/5.0"
+
+# Descargar desde un servidor interno con certificado TLS autofirmado
+pdf-downloader https://internal.corp.local/manuals/ --insecure -o ./manuales
+
+# Descargar varios formatos de documentos y presentaciones (PDF, PPTX, DOCX, ZIP)
+pdf-downloader https://example.com/workshop/ --ext pdf,pptx,docx,zip -o ./taller
+
+# Automatización con jq y modo silencioso para tareas cron (los errores siguen saliendo por stderr)
+pdf-downloader https://example.com/docs/ --json | jq '.files[] | select(.status == "failed")'
+pdf-downloader https://example.com/daily-reports/ -o ./informes-diarios --quiet
 ```
 
 ---
