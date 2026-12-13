@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qs, urldefrag, urljoin, urlparse
 
+import soupsieve
 from bs4 import BeautifulSoup
 
 # Scrapy-style `selector::attr(href)` compatibility
@@ -57,7 +58,7 @@ _NON_HTML_EXTENSIONS = {
     ".rpm",
 }
 
-_VIEWER_QUERY_KEYS = ("file", "url", "pdf", "src", "document", "doc")
+_VIEWER_QUERY_KEYS = {"file", "url", "pdf", "src", "document", "doc"}
 
 
 def normalize_extensions(extensions: tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -68,6 +69,37 @@ def normalize_extensions(extensions: tuple[str, ...] | list[str]) -> tuple[str, 
         if cleaned and f".{cleaned}" not in result:
             result.append(f".{cleaned}")
     return tuple(result) or (".pdf",)
+
+
+def parse_css_selector(css_selector: str) -> tuple[str, str | None]:
+    """Split an optional Scrapy-style ``::attr(name)`` suffix and validate the CSS selector."""
+    selector = css_selector.strip()
+    attr_name: str | None = None
+    attr_match = _SCRAPY_ATTR_RE.search(selector)
+    if attr_match:
+        attr_name = attr_match.group(1)
+        selector = selector[: attr_match.start()].strip()
+
+    if not selector:
+        raise ValueError("CSS selector cannot be empty")
+
+    try:
+        soupsieve.compile(selector)
+    except soupsieve.SelectorSyntaxError as exc:
+        raise ValueError(f"Invalid CSS selector '{css_selector}': {exc}") from exc
+
+    return selector, attr_name
+
+
+def _effective_base_url(soup: BeautifulSoup, page_url: str) -> str:
+    base_tag = soup.find("base", href=True)
+    if base_tag:
+        href = base_tag.get("href")
+        if isinstance(href, str) and href.strip():
+            resolved = _resolve_http_url(page_url, href)
+            if resolved:
+                return resolved
+    return page_url
 
 
 def _resolve_http_url(base_url: str, raw_url: str | None) -> str | None:
@@ -98,8 +130,10 @@ def _extract_embedded_viewer_url(url: str, base_url: str, dot_exts: tuple[str, .
     if not parsed.query:
         return None
     params = parse_qs(parsed.query)
-    for key in _VIEWER_QUERY_KEYS:
-        for value in params.get(key, []):
+    for key, values in params.items():
+        if key.lower() not in _VIEWER_QUERY_KEYS:
+            continue
+        for value in values:
             resolved = _resolve_http_url(url, value) or _resolve_http_url(base_url, value)
             if resolved and _matches_extension(resolved, dot_exts):
                 return resolved
@@ -116,6 +150,7 @@ def extract_file_urls(
     """Extract deduplicated document URLs from an HTML page."""
     dot_exts = normalize_extensions(extensions)
     soup = BeautifulSoup(html, "html.parser")
+    effective_base = _effective_base_url(soup, base_url)
     seen: set[str] = set()
     urls: list[str] = []
 
@@ -125,13 +160,7 @@ def extract_file_urls(
             urls.append(candidate)
 
     if css_selector:
-        attr_name: str | None = None
-        selector = css_selector.strip()
-        attr_match = _SCRAPY_ATTR_RE.search(selector)
-        if attr_match:
-            attr_name = attr_match.group(1)
-            selector = selector[: attr_match.start()].strip()
-
+        selector, attr_name = parse_css_selector(css_selector)
         for elem in soup.select(selector):
             raw = (
                 elem.get(attr_name)
@@ -139,7 +168,7 @@ def extract_file_urls(
                 else (elem.get("href") or elem.get("src") or elem.get("data"))
             )
             if isinstance(raw, str):
-                add(_resolve_http_url(base_url, raw))
+                add(_resolve_http_url(effective_base, raw))
         return urls
 
     # Default smart extraction across anchors and embedded documents
@@ -158,7 +187,7 @@ def extract_file_urls(
             raw = elem.get(attr)
             if not isinstance(raw, str):
                 continue
-            resolved = _resolve_http_url(base_url, raw)
+            resolved = _resolve_http_url(effective_base, raw)
             if not resolved:
                 continue
 
@@ -178,7 +207,7 @@ def extract_file_urls(
                 continue
 
             # Handle PDF.js / viewer URLs like viewer.html?file=/docs/slides.pdf
-            viewer_target = _extract_embedded_viewer_url(resolved, base_url, dot_exts)
+            viewer_target = _extract_embedded_viewer_url(resolved, effective_base, dot_exts)
             if viewer_target:
                 add(viewer_target)
 
@@ -190,9 +219,13 @@ def extract_page_links(
     base_url: str,
     *,
     allowed_hosts: set[str] | None = None,
+    skip_extensions: tuple[str, ...] = (),
 ) -> list[str]:
     """Extract HTML page links for recursive crawling."""
     soup = BeautifulSoup(html, "html.parser")
+    effective_base = _effective_base_url(soup, base_url)
+    extra_exts = normalize_extensions(skip_extensions) if skip_extensions else ()
+    ignored_exts = _NON_HTML_EXTENSIONS | set(extra_exts)
     seen: set[str] = set()
     links: list[str] = []
 
@@ -200,7 +233,7 @@ def extract_page_links(
         raw = elem.get("href")
         if not isinstance(raw, str):
             continue
-        resolved = _resolve_http_url(base_url, raw)
+        resolved = _resolve_http_url(effective_base, raw)
         if not resolved or resolved in seen:
             continue
         parsed = urlparse(resolved)
@@ -208,7 +241,7 @@ def extract_page_links(
         if allowed_hosts is not None and host not in allowed_hosts:
             continue
         path_lower = parsed.path.lower()
-        if any(path_lower.endswith(ext) for ext in _NON_HTML_EXTENSIONS):
+        if any(path_lower.endswith(ext) for ext in ignored_exts):
             continue
         seen.add(resolved)
         links.append(resolved)

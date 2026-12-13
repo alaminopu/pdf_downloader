@@ -10,8 +10,11 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 
 RUN pip install --no-cache-dir . \
-    && mkdir -p /downloads
+    && useradd --create-home --uid 1000 appuser \
+    && mkdir -p /downloads \
+    && chown appuser:appuser /downloads
 
+USER appuser
 WORKDIR /downloads
 
 ENTRYPOINT ["pdf-downloader"]

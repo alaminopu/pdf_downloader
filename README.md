@@ -11,15 +11,15 @@ A fast, lightweight async CLI tool for downloading PDFs (and other documents lik
 - **One-command usage** — pass any webpage URL (or direct PDF URL) right from the terminal.
 - **Smart link detection** — automatically finds `<a href>`, `<embed>`, `<iframe>`, `<object>`, and PDF.js viewer links, including files hosted on external CDNs.
 - **Recursive crawling** — follow same-domain subpages with `--depth N`.
-- **Safe filenames & resume** — decodes URL-encoded names, respects `Content-Disposition`, avoids overwrites/collisions, validates `%PDF-` headers, and skips already-downloaded files by default.
-- **Fast async downloads** — concurrent streaming with automatic retries, rate limiting (`--delay`), and Rich progress bars.
-- **Flexible filtering & auth** — `--ext`, `--selector`, `--include`/`--exclude`, `--dry-run`, custom headers, cookies, `cookies.txt`, and `--json` output.
+- **Safe filenames & resume** — decodes URL-encoded names, respects `Content-Disposition`, preserves dotted stems (e.g., arXiv IDs like `2401.12345.pdf`), prevents path traversal/collisions, validates `%PDF-` headers, and skips already-downloaded files by default.
+- **Fast async downloads** — concurrent streaming with automatic retries, shared rate limiting (`--delay`), atomic `.part` writes, and Rich progress bars.
+- **Flexible filtering & safe auth** — `--ext`, `--selector`, `--include`/`--exclude`, `--dry-run`, custom headers & cookies (scoped to starting origins so credentials never leak to external CDNs), `cookies.txt`, and `--json` output.
 
 ---
 
 ## Quick Start
 
-### Run without cloning (recommended with `uvx` or `pipx`)
+### Run without cloning (recommended with `uvx`)
 
 ```bash
 uvx --from git+https://github.com/alaminopu/pdf_downloader.git pdf-downloader https://example.com/slides/
@@ -67,7 +67,7 @@ pdf-downloader https://example.com/books/ --ext pdf,epub
 # Filter URLs with regex
 pdf-downloader https://example.com/docs/ --include 'chapter-\d+' --exclude 'draft'
 
-# Use a custom CSS selector (Scrapy ::attr(href) syntax also supported)
+# Use a custom CSS selector (bypasses --ext; Scrapy ::attr(href) syntax also supported)
 pdf-downloader https://example.com/slides/ --selector 'table a[href$=".pdf"]'
 
 # Batch download from a list of URLs (one per line)
@@ -93,7 +93,9 @@ docker compose run --rm pdf-downloader https://example.com/slides/
 
 # Or plain Docker
 docker build -t pdf-downloader .
-docker run --rm -v "$PWD/downloads:/downloads" pdf-downloader https://example.com/slides/
+mkdir -p downloads
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/downloads:/downloads" \
+  pdf-downloader https://example.com/slides/
 ```
 
 ---
@@ -106,24 +108,26 @@ docker run --rm -v "$PWD/downloads:/downloads" pdf-downloader https://example.co
 | `-f, --from-file PATH` | — | Read URLs from a file (one per line, `#` comments ignored) |
 | `-o, --output DIR` | `./downloads` | Output directory (also configurable via `PDF_DOWNLOADER_OUTPUT`) |
 | `-e, --ext EXT` | `pdf` | Extensions to download, comma-separated or repeated (e.g. `pdf,epub`) |
-| `-s, --selector CSS` | auto | Custom CSS selector for extracting links |
+| `-s, --selector CSS` | auto | Custom CSS selector for extracting links (bypasses `--ext`) |
 | `-d, --depth N` | `0` | Recursive same-domain crawl depth |
 | `--max-pages N` | `100` | Maximum HTML pages to crawl when `--depth > 0` |
 | `--include REGEX` | — | Only download URLs matching pattern (case-insensitive) |
 | `--exclude REGEX` | — | Skip URLs matching pattern (case-insensitive) |
 | `-c, --concurrency N` | `5` | Number of concurrent downloads |
-| `--delay SEC` | `0` | Politeness delay between requests |
+| `--delay SEC` | `0` | Politeness delay in seconds between request starts |
 | `--timeout SEC` | `30` | HTTP request timeout |
 | `--retries N` | `3` | Retry attempts on transient network/5xx errors |
 | `--overwrite` | off | Overwrite existing files instead of skipping them |
 | `--no-verify-content` | off | Skip PDF header / HTML error-page validation |
 | `--insecure` | off | Disable TLS/SSL certificate verification |
-| `-H, --header "K: V"` | — | Custom HTTP header (repeatable) |
-| `--cookie "K=V"` | — | Custom cookie (repeatable) |
+| `-H, --header "K: V"` | — | Custom HTTP header (repeatable; sent same-origin only) |
+| `--cookie "K=V"` | — | Custom cookie (repeatable; scoped to starting host) |
 | `--cookies-file PATH` | — | Load cookies from a Netscape `cookies.txt` file |
+| `--user-agent UA` | `pdf-downloader/...` | Custom `User-Agent` header |
 | `-n, --dry-run` | off | List discovered files without downloading |
 | `-q, --quiet` | off | Suppress progress bars and non-error output |
 | `--json` | off | Output structured JSON summary to stdout |
+| `-V, --version` | — | Show version and exit |
 
 ---
 
@@ -140,7 +144,7 @@ In **v2.0.0**, `pdf-downloader` moved from Scrapy to a lightweight async CLI (`h
 
 ```bash
 pip install -e ".[dev]"
-ruff check src tests
+ruff check src tests examples
 pytest -v
 ```
 

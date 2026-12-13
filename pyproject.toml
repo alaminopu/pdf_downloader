@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pdf-downloader"
-version = "2.0.0"
+dynamic = ["version"]
 description = "Fast async CLI tool for downloading PDFs and documents from webpages."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -48,6 +48,9 @@ pdf-downloader = "pdf_downloader.cli:main"
 Homepage = "https://github.com/alaminopu/pdf_downloader"
 Repository = "https://github.com/alaminopu/pdf_downloader"
 Issues = "https://github.com/alaminopu/pdf_downloader/issues"
+
+[tool.hatch.version]
+path = "src/pdf_downloader/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pdf_downloader"]

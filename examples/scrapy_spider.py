@@ -5,14 +5,25 @@ Requires Scrapy (`pip install scrapy`).
 Usage:
     scrapy runspider examples/scrapy_spider.py -a url=https://example.com/slides/
     scrapy runspider examples/scrapy_spider.py -a url=https://example.com/slides/ -a output=./pdfs
-    scrapy runspider examples/scrapy_spider.py -a url=https://example.com/slides/ -a selector='a[href$=".pdf"]::attr(href)'
+    scrapy runspider examples/scrapy_spider.py -a url=https://example.com/slides/ \\
+        -a selector='a[href$=".pdf"]::attr(href)'
 """
 
+import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import scrapy
 from scrapy.http import Request
+
+
+def _safe_filename(url: str, fallback: str = "document.pdf") -> str:
+    decoded_path = unquote(urlparse(url).path)
+    basename = re.split(r"[/\\]", decoded_path)[-1]
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]+', "_", basename).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
 
 
 class PdfDownloaderSpider(scrapy.Spider):
@@ -29,10 +40,11 @@ class PdfDownloaderSpider(scrapy.Spider):
         super().__init__(*args, **kwargs)
         if not url:
             raise ValueError(
-                "Please pass a target URL: scrapy runspider examples/scrapy_spider.py -a url=https://example.com/slides/"
+                "Please pass a target URL: "
+                "scrapy runspider examples/scrapy_spider.py -a url=https://example.com/slides/"
             )
         self.start_urls = [url]
-        self.output_dir = Path(output)
+        self.output_dir = Path(output).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.selector = selector
 
@@ -45,8 +57,9 @@ class PdfDownloaderSpider(scrapy.Spider):
             )
 
     def save_pdf(self, response):
-        parsed = urlparse(response.url)
-        filename = unquote(Path(parsed.path).name) or "document.pdf"
-        dest = self.output_dir / filename
+        filename = _safe_filename(response.url)
+        dest = (self.output_dir / filename).resolve()
+        if not dest.is_relative_to(self.output_dir):
+            raise ValueError(f"Unsafe output path: {dest}")
         self.logger.info("Saving PDF to %s", dest)
         dest.write_bytes(response.body)

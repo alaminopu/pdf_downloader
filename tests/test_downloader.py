@@ -1,14 +1,33 @@
 """Tests for async crawling and downloading with httpx.MockTransport."""
 
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
-from pdf_downloader.downloader import DownloadConfig, FileStatus, run_downloader
+from pdf_downloader.downloader import (
+    DownloadConfig,
+    FileStatus,
+    ProgressHooks,
+    run_downloader,
+)
 
 FAKE_PDF = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
 FAKE_EPUB = b"PK\x03\x04fake-epub-bytes"
+
+
+class _ChunkedStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], fail_after: int | None = None) -> None:
+        self._chunks = chunks
+        self._fail_after = fail_after
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for idx, chunk in enumerate(self._chunks):
+            if self._fail_after is not None and idx == self._fail_after:
+                raise httpx.ReadError("simulated mid-stream reset")
+            yield chunk
 
 
 @pytest.mark.asyncio
@@ -47,6 +66,63 @@ async def test_download_from_page_including_external_cdn(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_cross_origin_credentials_are_not_leaked(tmp_path: Path):
+    seen_headers: dict[str, dict[str, str]] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_headers[url] = {k.lower(): v for k, v in request.headers.items()}
+
+        if url == "https://portal.example.com/docs/":
+            html = (
+                '<a href="https://portal.example.com/internal.pdf">Internal</a>'
+                '<a href="https://cdn.thirdparty.net/public.pdf">CDN</a>'
+                '<a href="https://portal.example.com/redirect-out.pdf">Redirect</a>'
+                '<a href="http://portal.example.com/downgrade.pdf">HTTP Downgrade</a>'
+            )
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        if url == "https://portal.example.com/redirect-out.pdf":
+            return httpx.Response(
+                302, headers={"location": "https://s3.thirdparty.net/signed.pdf"}
+            )
+        return httpx.Response(200, content=FAKE_PDF, headers={"content-type": "application/pdf"})
+
+    config = DownloadConfig(
+        urls=["https://portal.example.com/docs/"],
+        output_dir=tmp_path,
+        headers={
+            "Authorization": "Bearer TOP_SECRET",
+            "X-API-Key": "secret-key",
+            "User-Agent": "custom-agent/1.0",
+        },
+        cookies={"session": "secret-cookie"},
+    )
+    summary = await run_downloader(config, transport=httpx.MockTransport(handler))
+    assert len(summary.downloaded) == 4
+
+    # Same-origin HTTPS gets credentials
+    internal = seen_headers["https://portal.example.com/internal.pdf"]
+    assert internal["authorization"] == "Bearer TOP_SECRET"
+    assert internal["x-api-key"] == "secret-key"
+    assert "session=secret-cookie" in internal.get("cookie", "")
+    assert internal["user-agent"] == "custom-agent/1.0"
+
+    # External CDN, cross-origin redirect target, and HTTPS->HTTP downgrade MUST NOT get credentials
+    for untrusted in (
+        "https://cdn.thirdparty.net/public.pdf",
+        "https://s3.thirdparty.net/signed.pdf",
+        "http://portal.example.com/downgrade.pdf",
+    ):
+        hdrs = seen_headers[untrusted]
+        assert "authorization" not in hdrs, f"Authorization leaked to {untrusted}"
+        assert "x-api-key" not in hdrs, f"X-API-Key leaked to {untrusted}"
+        assert (
+            "session=secret-cookie" not in hdrs.get("cookie", "")
+        ), f"Cookie leaked to {untrusted}"
+        assert hdrs["user-agent"] == "custom-agent/1.0"
+
+
+@pytest.mark.asyncio
 async def test_recursive_crawl_depth_and_resume_skip(tmp_path: Path):
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -72,11 +148,100 @@ async def test_recursive_crawl_depth_and_resume_skip(tmp_path: Path):
     first = await run_downloader(config, transport=httpx.MockTransport(handler))
     assert first.pages_crawled == 2
     assert len(first.downloaded) == 2
+    assert first.total_bytes == len(FAKE_PDF) * 2
 
-    # Second run skips existing files
+    # Second run skips existing files and reports 0 bytes downloaded
     second = await run_downloader(config, transport=httpx.MockTransport(handler))
     assert len(second.downloaded) == 0
     assert len(second.skipped) == 2
+    assert second.total_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_redirect_to_www_allows_recursive_crawl(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/course/":
+            return httpx.Response(301, headers={"location": "https://www.example.com/course/"})
+        if url == "https://www.example.com/course/":
+            return httpx.Response(
+                200,
+                text='<a href="/course/week1">Week 1</a>',
+                headers={"content-type": "text/html"},
+            )
+        if url == "https://www.example.com/course/week1":
+            return httpx.Response(
+                200, text='<a href="/files/w1.pdf">W1</a>', headers={"content-type": "text/html"}
+            )
+        if url == "https://www.example.com/files/w1.pdf":
+            return httpx.Response(
+                200, content=FAKE_PDF, headers={"content-type": "application/pdf"}
+            )
+        return httpx.Response(404)
+
+    config = DownloadConfig(urls=["https://example.com/course/"], output_dir=tmp_path, depth=1)
+    summary = await run_downloader(config, transport=httpx.MockTransport(handler))
+    assert len(summary.downloaded) == 1
+    assert (tmp_path / "w1.pdf").exists()
+
+
+@pytest.mark.asyncio
+async def test_max_pages_enforced_when_crawl_pages_fail(tmp_path: Path):
+    fetches = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fetches["count"] += 1
+        if str(request.url) == "https://example.com/":
+            links = "".join(f'<a href="/broken-{i}">B{i}</a>' for i in range(20))
+            return httpx.Response(200, text=links, headers={"content-type": "text/html"})
+        return httpx.Response(404)
+
+    config = DownloadConfig(
+        urls=["https://example.com/"], output_dir=tmp_path, depth=1, max_pages=3, retries=0
+    )
+    summary = await run_downloader(config, transport=httpx.MockTransport(handler))
+    assert fetches["count"] == 3
+    assert len(summary.crawl_errors) == 2
+
+
+@pytest.mark.asyncio
+async def test_split_pdf_header_chunks_and_midstream_retry(tmp_path: Path):
+    attempts = {"count": 0}
+    retries_recorded: list[Any] = []
+
+    class _TrackingHooks(ProgressHooks):
+        def on_download_start(self, url: str, filename: str, total_bytes: int | None) -> Any:
+            return f"tok-{attempts['count']}"
+
+        def on_download_retry(self, token: Any) -> None:
+            retries_recorded.append(token)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://example.com/":
+            return httpx.Response(
+                200, text='<a href="/split.pdf">Split</a>', headers={"content-type": "text/html"}
+            )
+        attempts["count"] += 1
+        # Split %PDF- across tiny 2-byte chunks; fail mid-stream on attempt 1
+        chunks = [b"%P", b"DF", b"-1.7\nbody\n%%EOF\n"]
+        fail_at = 2 if attempts["count"] == 1 else None
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/pdf"},
+            stream=_ChunkedStream(chunks, fail_after=fail_at),
+        )
+
+    config = DownloadConfig(urls=["https://example.com/"], output_dir=tmp_path, retries=2)
+    summary = await run_downloader(
+        config, hooks=_TrackingHooks(), transport=httpx.MockTransport(handler)
+    )
+
+    assert attempts["count"] == 2
+    assert len(retries_recorded) == 1
+    assert len(summary.downloaded) == 1
+    assert (tmp_path / "split.pdf").read_bytes() == b"%PDF-1.7\nbody\n%%EOF\n"
+    # No leftover .part files
+    assert [p.name for p in tmp_path.iterdir()] == ["split.pdf"]
 
 
 @pytest.mark.asyncio
@@ -104,25 +269,16 @@ async def test_rejects_html_masquerading_as_pdf(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_retries_transient_503_and_preserves_filename(tmp_path: Path):
-    attempts = {"pdf": 0}
-
+async def test_ext_zip_ignores_pdf_direct_response(tmp_path: Path):
     def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url) == "https://example.com/":
-            return httpx.Response(
-                200, text='<a href="/flaky.pdf">Flaky</a>', headers={"content-type": "text/html"}
-            )
-        attempts["pdf"] += 1
-        if attempts["pdf"] == 1:
-            return httpx.Response(503)
         return httpx.Response(200, content=FAKE_PDF, headers={"content-type": "application/pdf"})
 
-    config = DownloadConfig(urls=["https://example.com/"], output_dir=tmp_path, retries=2)
+    config = DownloadConfig(
+        urls=["https://example.com/download?id=1"], output_dir=tmp_path, extensions=("zip",)
+    )
     summary = await run_downloader(config, transport=httpx.MockTransport(handler))
-
-    assert attempts["pdf"] == 2
-    assert len(summary.downloaded) == 1
-    assert (tmp_path / "flaky.pdf").exists()
+    assert summary.discovered == []
+    assert len(summary.downloaded) == 0
 
 
 @pytest.mark.asyncio

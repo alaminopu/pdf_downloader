@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-# Characters disallowed across Windows/macOS/Linux filesystems + control chars
-_INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+# Characters disallowed across Windows/macOS/Linux filesystems + control chars (incl. DEL)
+_INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
 _WHITESPACE_RE = re.compile(r"\s+")
 
 # RFC 5987 filename*=charset'lang'value
@@ -33,7 +33,41 @@ _CONTENT_TYPE_EXT: dict[str, str] = {
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
 }
 
-MAX_FILENAME_LENGTH = 200
+# Script / web endpoint suffixes that should be replaced when Content-Type indicates a document
+_WEB_SCRIPT_EXTENSIONS = {
+    ".php",
+    ".asp",
+    ".aspx",
+    ".jsp",
+    ".jspx",
+    ".cgi",
+    ".do",
+    ".action",
+    ".html",
+    ".htm",
+    ".xhtml",
+    ".cfm",
+    ".pl",
+}
+
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
+
+# Safe UTF-8 byte cap leaving headroom for collision suffixes (_99) and temp .part names
+MAX_FILENAME_BYTES = 200
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def parse_content_disposition(header: str | None) -> str | None:
@@ -52,36 +86,46 @@ def parse_content_disposition(header: str | None) -> str | None:
 
     match = _CD_FILENAME_RE.search(header)
     if match:
+        # RFC 6266 standard filename="..." is NOT percent-encoded; preserve literal % chars
         raw_val = match.group("quoted") or match.group("unquoted")
         if raw_val:
-            return unquote(raw_val.strip())
+            return raw_val.strip()
 
     return None
 
 
-def sanitize_filename(name: str, max_length: int = MAX_FILENAME_LENGTH) -> str:
-    """Sanitize a filename against path traversal and invalid filesystem characters."""
-    decoded = unquote(name).strip()
+def sanitize_filename(name: str, max_bytes: int = MAX_FILENAME_BYTES) -> str:
+    """Sanitize a filename against path traversal, OS reserved names, and byte-length limits."""
+    raw = name.strip()
     # Strip any directory components from both POSIX and Windows separators
-    basename = re.split(r"[/\\]", decoded)[-1]
+    basename = re.split(r"[/\\]", raw)[-1]
     cleaned = _INVALID_CHARS_RE.sub("_", basename)
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip(" .")
 
     if not cleaned or cleaned in {".", ".."}:
         return ""
 
-    if len(cleaned) > max_length:
+    # Avoid Windows reserved device names (e.g., CON, NUL, COM1.pdf)
+    stem_part = cleaned.split(".", 1)[0].upper()
+    if stem_part in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+
+    if len(cleaned.encode("utf-8")) > max_bytes:
         stem, dot, ext = cleaned.rpartition(".")
-        if dot and stem and len(ext) <= 15:
-            allowed_stem = max_length - len(ext) - 1
-            cleaned = f"{stem[:allowed_stem].rstrip(' .')}.{ext}"
+        ext_bytes = len(ext.encode("utf-8"))
+        if dot and stem and 1 <= ext_bytes <= 15:
+            allowed_stem_bytes = max(1, max_bytes - ext_bytes - 1)
+            truncated_stem = _truncate_utf8(stem, allowed_stem_bytes).rstrip(" .")
+            cleaned = f"{truncated_stem}.{ext}" if truncated_stem else _truncate_utf8(
+                cleaned, max_bytes
+            ).rstrip(" .")
         else:
-            cleaned = cleaned[:max_length].rstrip(" .")
+            cleaned = _truncate_utf8(cleaned, max_bytes).rstrip(" .")
 
     return cleaned
 
 
-def _extension_from_content_type(content_type: str | None) -> str | None:
+def extension_from_content_type(content_type: str | None) -> str | None:
     if not content_type:
         return None
     mime = content_type.split(";", 1)[0].strip().lower()
@@ -96,9 +140,8 @@ def resolve_filename(
 ) -> str:
     """Determine a safe local filename for a downloaded URL."""
     normalized_exts = tuple(f".{ext.lstrip('.').lower()}" for ext in extensions)
-    default_ext = _extension_from_content_type(content_type) or (
-        normalized_exts[0] if normalized_exts else ".pdf"
-    )
+    ct_ext = extension_from_content_type(content_type)
+    default_ext = ct_ext or (normalized_exts[0] if normalized_exts else ".pdf")
 
     candidate = parse_content_disposition(content_disposition)
     if candidate:
@@ -107,19 +150,23 @@ def resolve_filename(
             return _ensure_extension(safe, default_ext, normalized_exts)
 
     parsed = urlparse(url)
-    path_name = sanitize_filename(parsed.path.rsplit("/", 1)[-1]) if parsed.path else ""
+    # Unquote the URL path segment ONCE before sanitizing (avoids double-unquoting)
+    raw_segment = unquote(parsed.path.rsplit("/", 1)[-1]) if parsed.path else ""
+    path_name = sanitize_filename(raw_segment) if raw_segment else ""
+
     if path_name:
         lower = path_name.lower()
         if any(lower.endswith(ext) for ext in normalized_exts):
             return path_name
-        # If URL path looks like a generic endpoint without a known doc extension,
-        # still keep its stem and attach the expected extension.
-        if "." not in path_name:
-            return f"{path_name}{default_ext}"
-        ct_ext = _extension_from_content_type(content_type)
-        if ct_ext and not lower.endswith(ct_ext):
-            return f"{Path(path_name).stem}{ct_ext}"
-        return path_name
+        if ct_ext and lower.endswith(ct_ext):
+            return path_name
+        # Replace dynamic script suffixes (e.g. download.php -> download.pdf),
+        # but preserve dotted stems like arXiv IDs (2401.12345 -> 2401.12345.pdf).
+        suffix_lower = Path(path_name).suffix.lower()
+        if suffix_lower in _WEB_SCRIPT_EXTENSIONS:
+            stem = Path(path_name).stem or "document"
+            return sanitize_filename(f"{stem}{default_ext}")
+        return _ensure_extension(path_name, default_ext, normalized_exts)
 
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
     return f"document_{digest}{default_ext}"
@@ -129,9 +176,18 @@ def _ensure_extension(name: str, default_ext: str, allowed_exts: tuple[str, ...]
     lower = name.lower()
     if any(lower.endswith(ext) for ext in allowed_exts):
         return name
-    if "." in name and len(name.rsplit(".", 1)[-1]) <= 6:
+    if lower.endswith(default_ext):
         return name
-    return f"{name}{default_ext}"
+    # Preserve known alphabetic document extensions (e.g. .epub, .zip),
+    # but append default_ext to numeric/versioned dots like 2401.12345 or v2.1
+    suffix = Path(name).suffix.lower()
+    if suffix and suffix in set(_CONTENT_TYPE_EXT.values()):
+        return name
+    return sanitize_filename(f"{name}{default_ext}")
+
+
+def _is_nonempty_regular_file(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
 
 
 def reserve_output_path(
@@ -142,34 +198,40 @@ def reserve_output_path(
     skip_existing: bool = True,
     overwrite: bool = False,
 ) -> tuple[Path, bool]:
-    """Choose a non-colliding output path and mark it reserved for this run.
+    """Choose a non-colliding output path safely inside ``output_dir`` and reserve it.
 
     Returns ``(path, should_skip)``.
     """
-    candidate_name = filename
-    key = candidate_name.lower()
-    candidate_path = output_dir / candidate_name
-
-    if (
-        skip_existing
-        and not overwrite
-        and key not in reserved
-        and candidate_path.exists()
-        and candidate_path.stat().st_size > 0
-    ):
-        reserved.add(key)
-        return candidate_path, True
-
-    stem = Path(filename).stem
-    suffix = Path(filename).suffix
+    resolved_dir = output_dir.resolve()
+    safe_name = sanitize_filename(filename) or "document.pdf"
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+    candidate_name = safe_name
     counter = 1
 
     while True:
         key = candidate_name.lower()
         candidate_path = output_dir / candidate_name
-        disk_conflict = not overwrite and candidate_path.exists()
-        if key not in reserved and not disk_conflict:
-            reserved.add(key)
-            return candidate_path, False
+
+        # Defense-in-depth containment check
+        if candidate_path.parent.resolve() != resolved_dir:
+            raise ValueError(f"Refusing path outside output directory: {candidate_path}")
+
+        if key not in reserved:
+            is_link = candidate_path.is_symlink()
+            is_dir = not is_link and candidate_path.is_dir()
+
+            # Never overwrite or skip a directory or symlink; pick a numbered alternative
+            if not is_link and not is_dir:
+                if skip_existing and not overwrite and _is_nonempty_regular_file(candidate_path):
+                    reserved.add(key)
+                    return candidate_path, True
+
+                # Existing 0-byte regular file can be cleanly replaced; non-empty needs overwrite
+                has_nonempty_file = _is_nonempty_regular_file(candidate_path)
+                if overwrite or not has_nonempty_file:
+                    reserved.add(key)
+                    return candidate_path, False
+
         candidate_name = f"{stem}_{counter}{suffix}"
         counter += 1

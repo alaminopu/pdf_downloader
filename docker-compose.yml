@@ -1,5 +1,6 @@
 services:
   pdf-downloader:
     build: .
+    user: "${UID:-1000}:${GID:-1000}"
     volumes:
       - ./downloads:/downloads

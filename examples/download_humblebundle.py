@@ -9,11 +9,21 @@ For modern use, try the main CLI with `--ext pdf,epub` and `--cookies-file cooki
 """
 
 import os
+import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import scrapy
 from scrapy.http import Request
+
+
+def _safe_filename(url: str, fallback: str = "download") -> str:
+    decoded_path = unquote(urlparse(url).path)
+    basename = re.split(r"[/\\]", decoded_path)[-1]
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]+', "_", basename).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
 
 
 class DownloadHumblebundle(scrapy.Spider):
@@ -25,7 +35,7 @@ class DownloadHumblebundle(scrapy.Spider):
         if not resolved_key:
             raise ValueError("Set KEY environment variable or pass -a key=YOUR_KEY")
         self.start_urls = [f"https://www.humblebundle.com/downloads?key={resolved_key}"]
-        self.output_dir = Path(output)
+        self.output_dir = Path(output).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     def parse(self, response):
@@ -34,8 +44,9 @@ class DownloadHumblebundle(scrapy.Spider):
             yield Request(url=response.urljoin(href), callback=self.save_file)
 
     def save_file(self, response):
-        parsed = urlparse(response.url)
-        filename = unquote(Path(parsed.path).name) or "download"
-        dest = self.output_dir / filename
+        filename = _safe_filename(response.url)
+        dest = (self.output_dir / filename).resolve()
+        if not dest.is_relative_to(self.output_dir):
+            raise ValueError(f"Unsafe output path: {dest}")
         self.logger.info("Saving file to %s", dest)
         dest.write_bytes(response.body)

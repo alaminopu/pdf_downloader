@@ -11,15 +11,15 @@ Una herramienta CLI asíncrona, rápida y ligera para descargar archivos PDF (y 
 - **Un solo comando** — pasa cualquier URL de página web (o URL directa de un PDF) desde la terminal.
 - **Detección inteligente de enlaces** — detecta automáticamente `<a href>`, `<embed>`, `<iframe>`, `<object>` y visores tipo PDF.js, incluyendo archivos alojados en CDNs externos.
 - **Rastreo recursivo** — sigue subpáginas del mismo dominio con `--depth N`.
-- **Nombres seguros y reanudación** — decodifica URLs, respeta `Content-Disposition`, evita colisiones, valida cabeceras `%PDF-` y omite archivos ya descargados por defecto.
-- **Descargas asíncronas rápidas** — descargas concurrentes con reintentos automáticos, límite de velocidad (`--delay`) y barras de progreso con Rich.
-- **Filtros y autenticación flexibles** — `--ext`, `--selector`, `--include`/`--exclude`, `--dry-run`, encabezados personalizados, cookies, `cookies.txt` y salida `--json`.
+- **Nombres seguros y reanudación** — decodifica URLs, respeta `Content-Disposition`, conserva nombres con puntos (como IDs de arXiv `2401.12345.pdf`), evita colisiones/traversal, valida cabeceras `%PDF-` y omite archivos ya descargados por defecto.
+- **Descargas asíncronas rápidas** — descargas concurrentes con reintentos automáticos, límite de velocidad compartido (`--delay`), escrituras atómicas `.part` y barras de progreso con Rich.
+- **Filtros y autenticación segura** — `--ext`, `--selector`, `--include`/`--exclude`, `--dry-run`, cabeceras y cookies personalizadas (restringidas al origen inicial para no filtrar credenciales a CDNs externos), `cookies.txt` y salida `--json`.
 
 ---
 
 ## Inicio Rápido
 
-### Ejecutar sin clonar (recomendado con `uvx` o `pipx`)
+### Ejecutar sin clonar (recomendado con `uvx`)
 
 ```bash
 uvx --from git+https://github.com/alaminopu/pdf_downloader.git pdf-downloader https://example.com/slides/
@@ -67,7 +67,7 @@ pdf-downloader https://example.com/books/ --ext pdf,epub
 # Filtrar URLs con expresiones regulares
 pdf-downloader https://example.com/docs/ --include 'capitulo-\d+' --exclude 'borrador'
 
-# Usar un selector CSS personalizado (compatible también con ::attr(href) de Scrapy)
+# Usar un selector CSS personalizado (omite --ext; compatible con ::attr(href) de Scrapy)
 pdf-downloader https://example.com/slides/ --selector 'table a[href$=".pdf"]'
 
 # Descargar desde una lista de URLs en un archivo (una por línea)
@@ -93,8 +93,41 @@ docker compose run --rm pdf-downloader https://example.com/slides/
 
 # O directamente con Docker
 docker build -t pdf-downloader .
-docker run --rm -v "$PWD/downloads:/downloads" pdf-downloader https://example.com/slides/
+mkdir -p downloads
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/downloads:/downloads" \
+  pdf-downloader https://example.com/slides/
 ```
+
+---
+
+## Opciones de la CLI
+
+| Opción | Por defecto | Descripción |
+| --- | --- | --- |
+| `URL [URL ...]` | — | Una o más URLs de páginas web o archivos directos |
+| `-f, --from-file PATH` | — | Leer URLs desde un archivo (una por línea, ignora comentarios `#`) |
+| `-o, --output DIR` | `./downloads` | Carpeta de salida (también configurable con `PDF_DOWNLOADER_OUTPUT`) |
+| `-e, --ext EXT` | `pdf` | Extensiones a descargar, separadas por comas o repetidas (ej. `pdf,epub`) |
+| `-s, --selector CSS` | auto | Selector CSS personalizado para extraer enlaces (omite `--ext`) |
+| `-d, --depth N` | `0` | Profundidad de rastreo recursivo en el mismo dominio |
+| `--max-pages N` | `100` | Número máximo de páginas HTML a rastrear con `--depth > 0` |
+| `--include REGEX` | — | Descargar solo URLs que coincidan con el patrón |
+| `--exclude REGEX` | — | Omitir URLs que coincidan con el patrón |
+| `-c, --concurrency N` | `5` | Número de descargas concurrentes |
+| `--delay SEC` | `0` | Espera en segundos entre el inicio de cada solicitud |
+| `--timeout SEC` | `30` | Tiempo máximo de espera por solicitud HTTP |
+| `--retries N` | `3` | Reintentos ante errores de red o respuestas 5xx |
+| `--overwrite` | desactivado | Sobrescribir archivos existentes en lugar de omitirlos |
+| `--no-verify-content` | desactivado | Desactivar la validación de cabecera PDF / páginas HTML |
+| `--insecure` | desactivado | Desactivar verificación TLS/SSL |
+| `-H, --header "K: V"` | — | Cabecera HTTP personalizada (repetible; solo en el mismo origen) |
+| `--cookie "K=V"` | — | Cookie personalizada (repetible; limitada al dominio inicial) |
+| `--cookies-file PATH` | — | Cargar cookies desde un archivo Netscape `cookies.txt` |
+| `--user-agent UA` | `pdf-downloader/...` | Cabecera `User-Agent` personalizada |
+| `-n, --dry-run` | desactivado | Listar archivos encontrados sin descargarlos |
+| `-q, --quiet` | desactivado | Ocultar barras de progreso y mensajes que no sean errores |
+| `--json` | desactivado | Mostrar resumen estructurado en formato JSON |
+| `-V, --version` | — | Mostrar versión y salir |
 
 ---
 
@@ -106,6 +139,14 @@ En la **v2.0.0**, `pdf-downloader` pasó de Scrapy a una CLI asíncrona ligera (
 - El código original exacto de la v1.0.0 se conserva en el [release v1.0.0](https://github.com/alaminopu/pdf_downloader/releases/tag/v1.0.0).
 
 ---
+
+## Desarrollo
+
+```bash
+pip install -e ".[dev]"
+ruff check src tests examples
+pytest -v
+```
 
 ## Licencia
 
