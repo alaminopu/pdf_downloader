@@ -1,5 +1,10 @@
 # Descargador de PDF
 
+[![CI](https://github.com/alaminopu/pdf_downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/alaminopu/pdf_downloader/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/alaminopu/pdf_downloader)](https://github.com/alaminopu/pdf_downloader/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-green.svg)](./LICENSE)
+
 > [English (EN)](./README.md)
 
 Una herramienta CLI asíncrona, rápida y ligera para descargar archivos PDF (y otros documentos como EPUB o ZIP) desde cualquier página web — sin necesidad de editar código.
@@ -12,8 +17,8 @@ Una herramienta CLI asíncrona, rápida y ligera para descargar archivos PDF (y 
 - **Detección inteligente de enlaces** — detecta automáticamente `<a href>`, `<embed>`, `<iframe>`, `<object>` y visores tipo PDF.js, incluyendo archivos alojados en CDNs externos.
 - **Rastreo recursivo** — sigue subpáginas del mismo dominio con `--depth N`.
 - **Nombres seguros y reanudación** — decodifica URLs, respeta `Content-Disposition`, conserva nombres con puntos (como IDs de arXiv `2401.12345.pdf`), evita colisiones/traversal, valida cabeceras `%PDF-` y omite archivos ya descargados por defecto.
-- **Descargas asíncronas rápidas** — descargas concurrentes con reintentos automáticos, límite de velocidad compartido (`--delay`), escrituras atómicas `.part` y barras de progreso con Rich.
-- **Filtros y autenticación segura** — `--ext`, `--selector`, `--include`/`--exclude`, `--dry-run`, cabeceras y cookies personalizadas (restringidas al origen inicial para no filtrar credenciales a CDNs externos), `cookies.txt` y salida `--json`.
+- **Descargas asíncronas rápidas** — descargas concurrentes con reintentos automáticos, límite de velocidad compartido (`--delay`), escrituras atómicas `.part`, límites de tamaño (`--min-size` / `--max-size`), `--keep-structure` y barras de progreso con Rich.
+- **Filtros, JS y autenticación segura** — `--ext`, `--selector`, `--include`/`--exclude`, `--dry-run`, soporte opcional `--js` (Playwright) para páginas con JavaScript, entrada por stdin (`--from-file -`), manifiesto SHA-256 (`--manifest`), cabeceras y cookies restringidas al origen inicial, `cookies.txt` y salida `--json`.
 
 ---
 
@@ -111,6 +116,16 @@ pdf-downloader https://example.com/workshop/ --ext pdf,pptx,docx,zip -o ./taller
 # Automatización con jq y modo silencioso para tareas cron (los errores siguen saliendo por stderr)
 pdf-downloader https://example.com/docs/ --json | jq '.files[] | select(.status == "failed")'
 pdf-downloader https://example.com/daily-reports/ -o ./informes-diarios --quiet
+
+# Conservar estructura de carpetas, limitar tamaños y guardar manifiesto SHA-256
+pdf-downloader https://example.com/course/ --depth 1 --keep-structure \
+  --min-size 10KB --max-size 50MB --manifest ./downloads/manifest.json
+
+# Leer URLs desde stdin
+cat urls.txt | pdf-downloader --from-file - -o ./piped-pdfs
+
+# Páginas renderizadas con JavaScript (requiere: pip install 'pdf-downloader[js]' && playwright install chromium)
+pdf-downloader https://spa.example.com/docs/ --js -o ./spa-pdfs
 ```
 
 ---
@@ -120,14 +135,13 @@ pdf-downloader https://example.com/daily-reports/ -o ./informes-diarios --quiet
 Sin necesidad de instalar Python. Los archivos descargados se guardan en `./downloads` en tu equipo:
 
 ```bash
-# Usando Docker Compose
-docker compose run --rm pdf-downloader https://example.com/slides/
-
-# O directamente con Docker
-docker build -t pdf-downloader .
+# Ejecutar la imagen precompilada desde GitHub Container Registry (sin clonar)
 mkdir -p downloads
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/downloads:/downloads" \
-  pdf-downloader https://example.com/slides/
+  ghcr.io/alaminopu/pdf_downloader:latest https://example.com/slides/
+
+# O usando Docker Compose desde el repositorio clonado
+docker compose run --rm pdf-downloader https://example.com/slides/
 ```
 
 ---
@@ -137,14 +151,19 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/downloads:/downloads" \
 | Opción | Por defecto | Descripción |
 | --- | --- | --- |
 | `URL [URL ...]` | — | Una o más URLs de páginas web o archivos directos |
-| `-f, --from-file PATH` | — | Leer URLs desde un archivo (una por línea, ignora comentarios `#`) |
+| `-f, --from-file PATH` | — | Leer URLs desde un archivo o `-` para stdin (una por línea, ignora `#`) |
 | `-o, --output DIR` | `./downloads` | Carpeta de salida (también configurable con `PDF_DOWNLOADER_OUTPUT`) |
+| `--keep-structure` | desactivado | Conservar estructura de dominio y carpetas dentro de la salida |
 | `-e, --ext EXT` | `pdf` | Extensiones a descargar, separadas por comas o repetidas (ej. `pdf,epub`) |
 | `-s, --selector CSS` | auto | Selector CSS personalizado para extraer enlaces (omite `--ext`) |
 | `-d, --depth N` | `0` | Profundidad de rastreo recursivo en el mismo dominio |
 | `--max-pages N` | `100` | Número máximo de páginas HTML a rastrear con `--depth > 0` |
 | `--include REGEX` | — | Descargar solo URLs que coincidan con el patrón |
 | `--exclude REGEX` | — | Omitir URLs que coincidan con el patrón |
+| `--min-size SIZE` | — | Omitir archivos menores que `SIZE` (ej. `10KB`, `1MB`) |
+| `--max-size SIZE` | — | Omitir archivos mayores que `SIZE` (ej. `50MB`, `1GB`) |
+| `--js` | desactivado | Renderizar páginas en Chromium con Playwright (`pdf-downloader[js]`) |
+| `--manifest PATH` | — | Guardar manifiesto JSON (URL, ruta, tamaño, SHA-256) en `PATH` |
 | `-c, --concurrency N` | `5` | Número de descargas concurrentes |
 | `--delay SEC` | `0` | Espera en segundos entre el inicio de cada solicitud |
 | `--timeout SEC` | `30` | Tiempo máximo de espera por solicitud HTTP |

@@ -35,6 +35,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+js = [
+    "playwright>=1.45",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",

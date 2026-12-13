@@ -35,9 +35,11 @@ from pdf_downloader.downloader import (
     FileStatus,
     ProgressHooks,
     run_downloader,
+    write_manifest,
 )
 from pdf_downloader.extractor import parse_css_selector
-from pdf_downloader.filenames import resolve_filename
+from pdf_downloader.filenames import parse_size, resolve_filename
+from pdf_downloader.js_renderer import ensure_playwright_available
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -86,15 +88,19 @@ def _load_cookie_jar(cookies_file: Path | None) -> http.cookiejar.MozillaCookieJ
     return jar
 
 
-def _load_urls(cli_urls: list[str], from_file: Path | None) -> list[str]:
+def _load_urls(cli_urls: list[str], from_file: str | None) -> list[str]:
     urls = list(cli_urls)
     if from_file is not None:
-        if not from_file.is_file():
-            raise ValueError(f"URL list file not found: {from_file}")
-        try:
-            content = from_file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ValueError(f"Could not read URL list file '{from_file}': {exc}") from exc
+        if from_file == "-":
+            content = sys.stdin.read()
+        else:
+            path = Path(from_file)
+            if not path.is_file():
+                raise ValueError(f"URL list file not found: {from_file}")
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValueError(f"Could not read URL list file '{from_file}': {exc}") from exc
         for line in content.splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("#"):
@@ -136,9 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-f",
         "--from-file",
-        type=Path,
         metavar="PATH",
-        help="Read starting URLs from a text file (one per line, # comments ignored).",
+        help="Read starting URLs from a text file or '-' for stdin (one per line, # comments).",
     )
     parser.add_argument(
         "-o",
@@ -147,6 +152,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path(default_output),
         metavar="DIR",
         help=f"Output directory for downloaded files (default: {default_output}).",
+    )
+    parser.add_argument(
+        "--keep-structure",
+        action="store_true",
+        help="Preserve remote host and directory path structure inside the output directory.",
     )
     parser.add_argument(
         "-e",
@@ -189,6 +199,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--exclude",
         metavar="REGEX",
         help="Skip URLs matching this case-insensitive regular expression.",
+    )
+    parser.add_argument(
+        "--min-size",
+        metavar="SIZE",
+        help="Skip files smaller than SIZE (e.g. 10KB, 1MB).",
+    )
+    parser.add_argument(
+        "--max-size",
+        metavar="SIZE",
+        help="Skip files larger than SIZE (e.g. 50MB, 1GB).",
+    )
+    parser.add_argument(
+        "--js",
+        action="store_true",
+        help="Render pages with headless Chromium via Playwright (requires pdf-downloader[js]).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        metavar="PATH",
+        help="Write a JSON download manifest (URL, path, size, SHA-256) to PATH.",
     )
     parser.add_argument(
         "-c",
@@ -341,10 +372,10 @@ class _RichProgressHooks(ProgressHooks):
                 f"  [green]✓[/green] {escape(result.path.name)} "
                 f"[dim]({_format_bytes(result.bytes_written)})[/dim]"
             )
-        elif result.status == FileStatus.SKIPPED and result.path:
-            self._out.print(
-                f"  [yellow]↷[/yellow] {escape(result.path.name)} [dim](exists)[/dim]"
-            )
+        elif result.status == FileStatus.SKIPPED:
+            label = escape(result.path.name) if result.path else escape(result.url)
+            reason = escape(result.error) if result.error else "exists"
+            self._out.print(f"  [yellow]↷[/yellow] {label} [dim]({reason})[/dim]")
 
 
 def _render_dry_run(
@@ -423,6 +454,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.selector:
             parse_css_selector(args.selector)
 
+        min_size = parse_size(args.min_size) if args.min_size else None
+        max_size = parse_size(args.max_size) if args.max_size else None
+        if min_size is not None and max_size is not None and min_size > max_size:
+            raise ValueError("--min-size cannot be greater than --max-size")
+
+        if args.js:
+            ensure_playwright_available()
+
         for flag, pattern in (("--include", args.include), ("--exclude", args.exclude)):
             if pattern:
                 try:
@@ -447,6 +486,10 @@ def main(argv: list[str] | None = None) -> int:
         max_pages=args.max_pages,
         include=args.include,
         exclude=args.exclude,
+        keep_structure=args.keep_structure,
+        min_size=min_size,
+        max_size=max_size,
+        use_js=args.js,
         concurrency=args.concurrency,
         delay=args.delay,
         timeout=args.timeout,
@@ -490,6 +533,13 @@ def main(argv: list[str] | None = None) -> int:
         if not args.as_json:
             err_console.print("\n[yellow]Interrupted by user.[/yellow]")
         return 130
+
+    if args.manifest is not None:
+        try:
+            write_manifest(summary, args.manifest)
+        except OSError as exc:
+            err_console.print(f"[red]Error writing manifest:[/red] {escape(str(exc))}")
+            return 1
 
     if args.as_json:
         print(json.dumps(summary.to_dict(), indent=2))

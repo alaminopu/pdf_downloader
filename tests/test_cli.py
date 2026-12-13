@@ -1,5 +1,6 @@
 """Tests for the CLI argument parsing, validation, and output rendering."""
 
+import io
 import json
 from pathlib import Path
 
@@ -35,12 +36,17 @@ def test_load_urls_from_file(tmp_path: Path):
         "# comment\nhttps://example.com/a\n\nhttps://example.com/b\nhttps://example.com/a\n",
         encoding="utf-8",
     )
-    urls = _load_urls(["https://example.com/c"], url_file)
+    urls = _load_urls(["https://example.com/c"], str(url_file))
     assert urls == [
         "https://example.com/c",
         "https://example.com/a",
         "https://example.com/b",
     ]
+
+
+def test_load_urls_from_stdin(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("sys.stdin", io.StringIO("# header\nhttps://example.com/s1\n"))
+    assert _load_urls([], "-") == ["https://example.com/s1"]
 
 
 def test_load_cookie_jar_netscape(tmp_path: Path):
@@ -72,6 +78,19 @@ def test_cli_validation_errors(tmp_path: Path):
     assert main(["https://example.com/", "--timeout", "nan"]) == 2
     assert main(["https://example.com/", "--delay", "-1"]) == 2
     assert main(["--from-file", str(tmp_path)]) == 2
+    assert main(["https://example.com/", "--max-size", "not-a-size"]) == 2
+    assert main(["https://example.com/", "--min-size", "50MB", "--max-size", "10MB"]) == 2
+
+
+def test_cli_js_flag_without_playwright_gives_clear_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    def fake_missing():
+        raise ValueError("JavaScript rendering (--js) requires the optional Playwright dependency.")
+
+    monkeypatch.setattr(cli, "ensure_playwright_available", fake_missing)
+    assert main(["https://example.com/", "--js"]) == 2
+    assert "Playwright" in capsys.readouterr().err
 
 
 def test_cli_handles_rich_markup_brackets_safely(

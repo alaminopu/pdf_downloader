@@ -1,5 +1,9 @@
 """Tests for async crawling and downloading with httpx.MockTransport."""
 
+import hashlib
+import json
+import os
+import stat
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -12,6 +16,7 @@ from pdf_downloader.downloader import (
     FileStatus,
     ProgressHooks,
     run_downloader,
+    write_manifest,
 )
 
 FAKE_PDF = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
@@ -322,3 +327,119 @@ async def test_multi_extension_epub_download(tmp_path: Path):
     summary = await run_downloader(config, transport=httpx.MockTransport(handler))
     assert len(summary.downloaded) == 1
     assert (tmp_path / "b1.epub").read_bytes() == FAKE_EPUB
+
+
+@pytest.mark.asyncio
+async def test_keep_structure_permissions_sha256_and_manifest(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/course/":
+            html = (
+                '<a href="/week1/slides.pdf">W1</a>'
+                '<a href="/week2/slides.pdf">W2</a>'
+            )
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        return httpx.Response(200, content=FAKE_PDF, headers={"content-type": "application/pdf"})
+
+    config = DownloadConfig(
+        urls=["https://example.com/course/"],
+        output_dir=tmp_path,
+        keep_structure=True,
+    )
+    summary = await run_downloader(config, transport=httpx.MockTransport(handler))
+    assert len(summary.downloaded) == 2
+
+    p1 = tmp_path / "example.com" / "week1" / "slides.pdf"
+    p2 = tmp_path / "example.com" / "week2" / "slides.pdf"
+    assert p1.read_bytes() == FAKE_PDF
+    assert p2.read_bytes() == FAKE_PDF
+
+    # Verify non-0600 standard file mode on POSIX (group/other readable unless umask restricts)
+    if os.name != "nt":
+        mode = stat.S_IMODE(p1.stat().st_mode)
+        assert mode & stat.S_IRUSR
+        assert mode & stat.S_IWUSR
+        # NamedTemporaryFile default was 0600; verify group-read bit when umask allows it
+        assert mode != 0o600 or (os.umask(0o022) and False)
+
+    expected_sha = hashlib.sha256(FAKE_PDF).hexdigest()
+    assert all(r.sha256 == expected_sha for r in summary.downloaded)
+
+    manifest_path = tmp_path / "manifest.json"
+    write_manifest(summary, manifest_path)
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["downloaded"] == 2
+    assert data["files"][0]["sha256"] == expected_sha
+
+
+@pytest.mark.asyncio
+async def test_min_size_and_max_size_guards(tmp_path: Path):
+    big_pdf = b"%PDF-1.7\n" + (b"x" * 2000)
+    small_pdf = b"%PDF-1.7\nok"
+    just_right = b"%PDF-1.7\n" + (b"y" * 200)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://example.com/":
+            html = (
+                '<a href="/big.pdf">Big</a>'
+                '<a href="/big_stream.pdf">Big Stream</a>'
+                '<a href="/small.pdf">Small</a>'
+                '<a href="/good.pdf">Good</a>'
+            )
+            return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+        if url.endswith("/big.pdf"):
+            return httpx.Response(
+                200,
+                content=big_pdf,
+                headers={"content-type": "application/pdf", "content-length": str(len(big_pdf))},
+            )
+        if url.endswith("/big_stream.pdf"):
+            # Omit Content-Length to test mid-stream enforcement
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/pdf"},
+                stream=_ChunkedStream([big_pdf[:500], big_pdf[500:]]),
+            )
+        if url.endswith("/small.pdf"):
+            return httpx.Response(
+                200, content=small_pdf, headers={"content-type": "application/pdf"}
+            )
+        return httpx.Response(
+            200, content=just_right, headers={"content-type": "application/pdf"}
+        )
+
+    config = DownloadConfig(
+        urls=["https://example.com/"],
+        output_dir=tmp_path,
+        min_size=50,
+        max_size=1000,
+    )
+    summary = await run_downloader(config, transport=httpx.MockTransport(handler))
+    assert len(summary.downloaded) == 1
+    assert len(summary.skipped) == 3
+    assert len(summary.failed) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["good.pdf"]
+
+
+@pytest.mark.asyncio
+async def test_js_renderer_hook_extracts_dynamic_links(tmp_path: Path):
+    class _FakeJsRenderer:
+        async def fetch_html(self, url: str) -> tuple[str, str]:
+            return url, '<div id="app"><a href="/dynamic.pdf">Dynamic</a></div>'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://spa.example.com/dynamic.pdf":
+            return httpx.Response(
+                200, content=FAKE_PDF, headers={"content-type": "application/pdf"}
+            )
+        return httpx.Response(404)
+
+    config = DownloadConfig(urls=["https://spa.example.com/"], output_dir=tmp_path, use_js=True)
+    summary = await run_downloader(
+        config,
+        transport=httpx.MockTransport(handler),
+        js_renderer=_FakeJsRenderer(),  # type: ignore[arg-type]
+    )
+    assert len(summary.downloaded) == 1
+    assert (tmp_path / "dynamic.pdf").read_bytes() == FAKE_PDF

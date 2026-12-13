@@ -62,6 +62,59 @@ _WINDOWS_RESERVED_NAMES = {
 # Safe UTF-8 byte cap leaving headroom for collision suffixes (_99) and temp .part names
 MAX_FILENAME_BYTES = 200
 
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
+_SIZE_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1000,
+    "kib": 1024,
+    "m": 1024**2,
+    "mb": 1000**2,
+    "mib": 1024**2,
+    "g": 1024**3,
+    "gb": 1000**3,
+    "gib": 1024**3,
+}
+
+
+def parse_size(spec: str) -> int:
+    """Parse a human-readable byte size like '50MB', '10KB', '1.5GiB', or '4096'."""
+    match = _SIZE_RE.match(spec)
+    if not match:
+        raise ValueError(
+            f"Invalid size '{spec}'. Examples: 500KB, 50MB, 1.5GB, 1024"
+        )
+    number = float(match.group(1))
+    unit = match.group(2).lower()
+    if unit not in _SIZE_MULTIPLIERS:
+        raise ValueError(
+            f"Unknown size unit '{match.group(2)}' in '{spec}'. Use B, KB, MB, GB, KiB, MiB, GiB."
+        )
+    return int(number * _SIZE_MULTIPLIERS[unit])
+
+
+def resolve_output_subdir(root_dir: Path, url: str) -> Path:
+    """Build a safe subdirectory under ``root_dir`` mirroring the URL's host and directory path."""
+    resolved_root = root_dir.resolve()
+    parsed = urlparse(url)
+    host = sanitize_filename((parsed.hostname or "unknown").lower(), max_bytes=120) or "unknown"
+
+    raw_parts = [p for p in parsed.path.split("/")[:-1] if p]
+    safe_parts = [host]
+    for raw_part in raw_parts:
+        decoded = unquote(raw_part)
+        if decoded in {".", ".."}:
+            continue
+        cleaned = sanitize_filename(decoded, max_bytes=120)
+        if cleaned and cleaned not in {".", ".."}:
+            safe_parts.append(cleaned)
+
+    target = root_dir.joinpath(*safe_parts)
+    if not target.resolve().is_relative_to(resolved_root):
+        raise ValueError(f"Refusing subdirectory outside output directory: {target}")
+    return target
+
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     encoded = text.encode("utf-8")
@@ -210,8 +263,8 @@ def reserve_output_path(
     counter = 1
 
     while True:
-        key = candidate_name.lower()
         candidate_path = output_dir / candidate_name
+        key = f"{resolved_dir}/{candidate_name}".lower()
 
         # Defense-in-depth containment check
         if candidate_path.parent.resolve() != resolved_dir:

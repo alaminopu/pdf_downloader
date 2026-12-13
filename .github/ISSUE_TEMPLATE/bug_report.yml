@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in pdf-downloader.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & Output
+      description: Paste the exact command you ran (redact any secrets/tokens) and its output.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & Environment
+      description: Output of `pdf-downloader --version`, Python version, and OS.
+      placeholder: "pdf-downloader 2.1.0, Python 3.12, macOS 15"
+    validations:
+      required: true

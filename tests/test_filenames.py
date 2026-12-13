@@ -2,11 +2,15 @@
 
 from pathlib import Path
 
+import pytest
+
 from pdf_downloader.filenames import (
     MAX_FILENAME_BYTES,
     parse_content_disposition,
+    parse_size,
     reserve_output_path,
     resolve_filename,
+    resolve_output_subdir,
     sanitize_filename,
 )
 
@@ -126,3 +130,21 @@ def test_reserve_output_path_overwrite(tmp_path: Path):
     )
     assert path == existing
     assert skipped is False
+
+
+def test_parse_size_units_and_validation():
+    assert parse_size("512") == 512
+    assert parse_size("10KB") == 10_000
+    assert parse_size("10KiB") == 10_240
+    assert parse_size("1.5MB") == 1_500_000
+    assert parse_size("2MiB") == 2 * 1024 * 1024
+    with pytest.raises(ValueError):
+        parse_size("-5MB")
+    with pytest.raises(ValueError):
+        parse_size("10XB")
+
+
+def test_resolve_output_subdir_mirrors_path_and_blocks_traversal(tmp_path: Path):
+    sub = resolve_output_subdir(tmp_path, "https://example.com/cs101/week%201/../week2/slides.pdf")
+    assert sub == tmp_path / "example.com" / "cs101" / "week 1" / "week2"
+    assert sub.resolve().is_relative_to(tmp_path.resolve())

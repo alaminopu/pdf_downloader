@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest a new feature or usability improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the real-world workflow or pain point.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI / Behavior
+      description: Example command or flags you'd love to run.
+      placeholder: "pdf-downloader https://example.com --some-flag"

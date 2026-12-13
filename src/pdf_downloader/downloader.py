@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import hashlib
 import http.cookiejar
+import json
+import os
 import tempfile
 import time
 from collections import deque
@@ -29,7 +32,9 @@ from pdf_downloader.filenames import (
     extension_from_content_type,
     reserve_output_path,
     resolve_filename,
+    resolve_output_subdir,
 )
+from pdf_downloader.js_renderer import JsPageRenderer
 
 DEFAULT_USER_AGENT = (
     f"pdf-downloader/{__version__} (+https://github.com/alaminopu/pdf_downloader)"
@@ -61,6 +66,7 @@ class FileResult:
     status: FileStatus
     path: Path | None = None
     bytes_written: int = 0
+    sha256: str | None = None
     error: str | None = None
 
 
@@ -104,11 +110,23 @@ class DownloadSummary:
                     "status": r.status.value,
                     "path": str(r.path) if r.path else None,
                     "bytes": r.bytes_written,
+                    "sha256": r.sha256,
                     "error": r.error,
                 }
                 for r in self.results
             ],
         }
+
+
+def write_manifest(summary: DownloadSummary, manifest_path: Path) -> None:
+    """Write a JSON manifest mapping downloaded files to their source URLs and SHA-256 hashes."""
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "version": __version__,
+        **summary.to_dict(),
+    }
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 @dataclass(slots=True)
@@ -121,6 +139,10 @@ class DownloadConfig:
     max_pages: int = 100
     include: str | None = None
     exclude: str | None = None
+    keep_structure: bool = False
+    min_size: int | None = None
+    max_size: int | None = None
+    use_js: bool = False
     concurrency: int = 5
     delay: float = 0.0
     timeout: float = 30.0
@@ -172,6 +194,15 @@ class _RateLimiter:
                 await asyncio.sleep(self._next_allowed - now)
                 now = time.monotonic()
             self._next_allowed = now + self._delay
+
+
+def _default_file_mode() -> int:
+    """Return standard user-readable file permissions respecting the current process umask."""
+    if os.name == "nt":
+        return 0o644
+    current_umask = os.umask(0o022)
+    os.umask(current_umask)
+    return 0o666 & ~current_umask
 
 
 def _make_origin_header_hook(
@@ -318,13 +349,23 @@ class _PageFetchResult:
     html: str = ""
 
 
+class _SkipBySize(Exception):
+    """Internal control-flow signal when a file is skipped due to --min-size / --max-size."""
+
+
 async def _fetch_page_with_retries(
     client: httpx.AsyncClient,
     url: str,
     dot_exts: tuple[str, ...],
     retries: int,
     rate_limiter: _RateLimiter,
+    js_renderer: JsPageRenderer | None = None,
 ) -> _PageFetchResult:
+    if js_renderer is not None:
+        await rate_limiter.acquire()
+        final_url, html = await js_renderer.fetch_html(url)
+        return _PageFetchResult(kind="html", final_url=final_url, html=html)
+
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
         retry_wait: float | None = None
@@ -381,6 +422,7 @@ async def _download_single_file(
     lock: asyncio.Lock,
     semaphore: asyncio.Semaphore,
     rate_limiter: _RateLimiter,
+    file_mode: int,
     hooks: ProgressHooks,
 ) -> FileResult:
     async with semaphore:
@@ -407,23 +449,49 @@ async def _download_single_file(
                             else None
                         )
 
+                        # Early size guard before allocating disk space or reading body
+                        if (
+                            config.max_size is not None
+                            and total_bytes is not None
+                            and total_bytes > config.max_size
+                        ):
+                            raise _SkipBySize(
+                                f"size {total_bytes} B exceeds --max-size ({config.max_size} B)"
+                            )
+                        if (
+                            config.min_size is not None
+                            and total_bytes is not None
+                            and total_bytes < config.min_size
+                        ):
+                            raise _SkipBySize(
+                                f"size {total_bytes} B below --min-size ({config.min_size} B)"
+                            )
+
+                        final_url_str = str(response.url)
                         filename = resolve_filename(
-                            str(response.url),
+                            final_url_str,
                             content_disposition=content_disp,
                             content_type=content_type,
                             extensions=config.extensions,
                         )
 
+                        target_dir = (
+                            resolve_output_subdir(config.output_dir, final_url_str)
+                            if config.keep_structure
+                            else config.output_dir
+                        )
+                        target_dir.mkdir(parents=True, exist_ok=True)
+
                         async with lock:
                             dest_path, should_skip = reserve_output_path(
-                                config.output_dir,
+                                target_dir,
                                 filename,
                                 reserved,
                                 skip_existing=config.skip_existing,
                                 overwrite=config.overwrite,
                             )
                             if not should_skip:
-                                reserved_key = dest_path.name.lower()
+                                reserved_key = f"{target_dir.resolve()}/{dest_path.name}".lower()
 
                         if should_skip:
                             result = FileResult(
@@ -439,11 +507,12 @@ async def _download_single_file(
                         bytes_written = 0
                         validated = not config.verify_content
                         probe_buf = bytearray()
+                        hasher = hashlib.sha256()
 
                         # O_CREAT | O_EXCL temp file prevents predictable-name symlink attacks
                         with tempfile.NamedTemporaryFile(
                             mode="wb",
-                            dir=config.output_dir,
+                            dir=target_dir,
                             prefix=".dl-",
                             suffix=".part",
                             delete=False,
@@ -452,6 +521,13 @@ async def _download_single_file(
                             async for chunk in response.aiter_bytes(chunk_size=65536):
                                 if not chunk:
                                     continue
+
+                                projected = bytes_written + len(probe_buf) + len(chunk)
+                                if config.max_size is not None and projected > config.max_size:
+                                    raise _SkipBySize(
+                                        f"exceeds --max-size ({config.max_size} B)"
+                                    )
+
                                 if not validated:
                                     probe_buf.extend(chunk)
                                     if len(probe_buf) >= PDF_PROBE_BYTES:
@@ -461,12 +537,14 @@ async def _download_single_file(
                                         if err:
                                             raise ValueError(err)
                                         tmp_fh.write(probe_buf)
+                                        hasher.update(probe_buf)
                                         bytes_written += len(probe_buf)
                                         hooks.on_download_chunk(token, len(probe_buf))
                                         probe_buf.clear()
                                         validated = True
                                 else:
                                     tmp_fh.write(chunk)
+                                    hasher.update(chunk)
                                     bytes_written += len(chunk)
                                     hooks.on_download_chunk(token, len(chunk))
 
@@ -477,6 +555,7 @@ async def _download_single_file(
                                 if err:
                                     raise ValueError(err)
                                 tmp_fh.write(probe_buf)
+                                hasher.update(probe_buf)
                                 bytes_written += len(probe_buf)
                                 hooks.on_download_chunk(token, len(probe_buf))
                                 probe_buf.clear()
@@ -484,6 +563,13 @@ async def _download_single_file(
                         if bytes_written == 0:
                             raise ValueError("Server returned an empty file")
 
+                        if config.min_size is not None and bytes_written < config.min_size:
+                            raise _SkipBySize(
+                                f"size {bytes_written} B below --min-size ({config.min_size} B)"
+                            )
+
+                        if os.name != "nt":
+                            os.chmod(part_path, file_mode)
                         part_path.replace(dest_path)
                         part_path = None
                         reserved_key = None
@@ -492,10 +578,19 @@ async def _download_single_file(
                             status=FileStatus.DOWNLOADED,
                             path=dest_path,
                             bytes_written=bytes_written,
+                            sha256=hasher.hexdigest(),
                         )
                         hooks.on_download_complete(token, result)
                         return result
 
+            except _SkipBySize as exc:
+                result = FileResult(
+                    url=url,
+                    status=FileStatus.SKIPPED,
+                    error=str(exc),
+                )
+                hooks.on_download_complete(token, result)
+                return result
             except ValueError as exc:
                 result = FileResult(url=url, status=FileStatus.FAILED, error=str(exc))
                 hooks.on_download_complete(token, result)
@@ -548,12 +643,14 @@ async def run_downloader(
     hooks: ProgressHooks | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     on_discovered: Callable[[list[str]], None] | None = None,
+    js_renderer: JsPageRenderer | None = None,
 ) -> DownloadSummary:
     """Crawl starting URL(s) and download discovered files concurrently."""
     active_hooks = hooks or ProgressHooks()
     summary = DownloadSummary()
     dot_exts = normalize_extensions(config.extensions)
     rate_limiter = _RateLimiter(config.delay)
+    file_mode = _default_file_mode()
 
     user_agent, scoped_headers = _split_headers(config)
     trusted_origins = {
@@ -594,73 +691,95 @@ async def run_downloader(
                 discovered_set.add(file_url)
                 discovered_urls.append(file_url)
 
-        while queue and pages_attempted < config.max_pages:
-            page_url, current_depth = queue.popleft()
-            if page_url in visited_pages:
-                continue
-            visited_pages.add(page_url)
+        async def _crawl(active_js: JsPageRenderer | None) -> None:
+            nonlocal pages_attempted
+            while queue and pages_attempted < config.max_pages:
+                page_url, current_depth = queue.popleft()
+                if page_url in visited_pages:
+                    continue
+                visited_pages.add(page_url)
 
-            # Fast-path: if a starting URL directly points to a target file extension,
-            # queue it for download without fetching the body during crawl.
-            path_lower = urlparse(page_url).path.lower()
-            if current_depth == 0 and any(path_lower.endswith(ext) for ext in dot_exts):
-                record_file(page_url)
-                active_hooks.on_crawl_page(page_url, current_depth, 1)
-                continue
+                # Fast-path: if a starting URL directly points to a target file extension,
+                # queue it for download without fetching the body during crawl.
+                path_lower = urlparse(page_url).path.lower()
+                if current_depth == 0 and any(path_lower.endswith(ext) for ext in dot_exts):
+                    record_file(page_url)
+                    active_hooks.on_crawl_page(page_url, current_depth, 1)
+                    continue
 
-            pages_attempted += 1
-            try:
-                page = await _fetch_page_with_retries(
-                    client, page_url, dot_exts, config.retries, rate_limiter
-                )
-            except Exception as exc:
-                summary.crawl_errors.append((page_url, str(exc)))
-                continue
+                pages_attempted += 1
+                try:
+                    page = await _fetch_page_with_retries(
+                        client,
+                        page_url,
+                        dot_exts,
+                        config.retries,
+                        rate_limiter,
+                        js_renderer=active_js,
+                    )
+                except Exception as exc:
+                    summary.crawl_errors.append((page_url, str(exc)))
+                    continue
 
-            summary.pages_crawled += 1
-            final_url = page.final_url
-            visited_pages.add(final_url)
+                summary.pages_crawled += 1
+                final_url = page.final_url
+                visited_pages.add(final_url)
 
-            final_host = urlparse(final_url).netloc.lower()
-            if current_depth == 0 and final_host:
-                allowed_hosts.add(final_host)
+                final_host = urlparse(final_url).netloc.lower()
+                if current_depth == 0 and final_host:
+                    allowed_hosts.add(final_host)
 
-            if page.kind == "direct":
-                record_file(final_url)
-                active_hooks.on_crawl_page(final_url, current_depth, 1)
-                continue
+                if page.kind == "direct":
+                    record_file(final_url)
+                    active_hooks.on_crawl_page(final_url, current_depth, 1)
+                    continue
 
-            if page.kind == "skip":
-                active_hooks.on_crawl_page(final_url, current_depth, 0)
-                continue
+                if page.kind == "skip":
+                    active_hooks.on_crawl_page(final_url, current_depth, 0)
+                    continue
 
-            # If a recursive subpage redirected to an external host, do not scrape it
-            if current_depth > 0 and final_host not in allowed_hosts:
-                active_hooks.on_crawl_page(final_url, current_depth, 0)
-                continue
+                # If a recursive subpage redirected to an external host, do not scrape it
+                if current_depth > 0 and final_host not in allowed_hosts:
+                    active_hooks.on_crawl_page(final_url, current_depth, 0)
+                    continue
 
-            found = extract_file_urls(
-                page.html,
-                final_url,
-                extensions=config.extensions,
-                css_selector=config.selector,
-            )
-            for file_url in found:
-                record_file(file_url)
-
-            active_hooks.on_crawl_page(final_url, current_depth, len(found))
-
-            if current_depth < config.depth:
-                sub_links = extract_page_links(
+                found = extract_file_urls(
                     page.html,
                     final_url,
-                    allowed_hosts=allowed_hosts,
-                    skip_extensions=config.extensions,
+                    extensions=config.extensions,
+                    css_selector=config.selector,
                 )
-                for link in sub_links:
-                    if link not in visited_pages and link not in queued_pages:
-                        queued_pages.add(link)
-                        queue.append((link, current_depth + 1))
+                for file_url in found:
+                    record_file(file_url)
+
+                active_hooks.on_crawl_page(final_url, current_depth, len(found))
+
+                if current_depth < config.depth:
+                    sub_links = extract_page_links(
+                        page.html,
+                        final_url,
+                        allowed_hosts=allowed_hosts,
+                        skip_extensions=config.extensions,
+                    )
+                    for link in sub_links:
+                        if link not in visited_pages and link not in queued_pages:
+                            queued_pages.add(link)
+                            queue.append((link, current_depth + 1))
+
+        if js_renderer is not None:
+            await _crawl(js_renderer)
+        elif config.use_js:
+            async with JsPageRenderer(
+                user_agent=user_agent,
+                scoped_headers=scoped_headers,
+                trusted_origins=trusted_origins,
+                cookies=cookies,
+                timeout=config.timeout,
+                verify_ssl=config.verify_ssl,
+            ) as owned_js:
+                await _crawl(owned_js)
+        else:
+            await _crawl(None)
 
         filtered = filter_urls(
             discovered_urls,
@@ -693,6 +812,7 @@ async def run_downloader(
                 lock=lock,
                 semaphore=semaphore,
                 rate_limiter=rate_limiter,
+                file_mode=file_mode,
                 hooks=active_hooks,
             )
             for file_url in filtered
