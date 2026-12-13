@@ -1,7 +1,18 @@
-FROM python:3
-ENV PYTHONUNBUFFERED 1
-RUN mkdir /app
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PDF_DOWNLOADER_OUTPUT=/downloads
+
 WORKDIR /app
-ADD requirements.txt /app/
-RUN pip install -r requirements.txt
-COPY . /app/
+
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+
+RUN pip install --no-cache-dir . \
+    && mkdir -p /downloads
+
+WORKDIR /downloads
+
+ENTRYPOINT ["pdf-downloader"]
+CMD ["--help"]
