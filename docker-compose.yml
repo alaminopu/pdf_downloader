@@ -1,15 +1,6 @@
-version: '3'
 services:
-  download:
+  pdf-downloader:
     build: .
-    command: bash -c "cd /app/ && scrapy runspider pdf_downloader.py"
+    user: "${UID:-1000}:${GID:-1000}"
     volumes:
-      - ./pdf_downloader.py:/app/pdf_downloader.py
-
-  download_humblebundle:
-    build: .
-    command: bash -c "cd /app/ && scrapy runspider download_humblebundle.py"
-    volumes:
-      - ./download_humblebundle.py:/app/download_humblebundle.py
-    environment:
-      - KEY=
+      - ./downloads:/downloads

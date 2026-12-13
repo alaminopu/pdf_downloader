@@ -1,26 +1,153 @@
-# Scrapy PDF Downloader 
+# PDF Downloader
 
-A Scrapy Spider for downloading PDF files from a webpage. 
+> [Español (ES)](./README.es-ES.md)
 
-# Installation
+A fast, lightweight async CLI tool for downloading PDFs (and other documents like EPUBs or ZIPs) from any webpage — no code editing required.
 
-1. Create a virtualenv -  [How to create virtualenv](http://docs.python-guide.org/en/latest/dev/virtualenvs/)
-2. Activate the virtualenv - `source path/to/bin/activate`
-3. Run `pip install -r requirements.txt`
+---
 
-Note: Skip this section if you running using docker
+## Features
 
-# Run
+- **One-command usage** — pass any webpage URL (or direct PDF URL) right from the terminal.
+- **Smart link detection** — automatically finds `<a href>`, `<embed>`, `<iframe>`, `<object>`, and PDF.js viewer links, including files hosted on external CDNs.
+- **Recursive crawling** — follow same-domain subpages with `--depth N`.
+- **Safe filenames & resume** — decodes URL-encoded names, respects `Content-Disposition`, preserves dotted stems (e.g., arXiv IDs like `2401.12345.pdf`), prevents path traversal/collisions, validates `%PDF-` headers, and skips already-downloaded files by default.
+- **Fast async downloads** — concurrent streaming with automatic retries, shared rate limiting (`--delay`), atomic `.part` writes, and Rich progress bars.
+- **Flexible filtering & safe auth** — `--ext`, `--selector`, `--include`/`--exclude`, `--dry-run`, custom headers & cookies (scoped to starting origins so credentials never leak to external CDNs), `cookies.txt`, and `--json` output.
 
-`scrapy runspider pdf_downloader.py` 
+---
 
-`scrapy runspider download_humblebundle.py` 
+## Quick Start
 
+### Run without cloning (recommended with `uvx`)
 
-# Run using docker
+```bash
+uvx --from git+https://github.com/alaminopu/pdf_downloader.git pdf-downloader https://example.com/slides/
+```
 
-`docker-compose run download`
+### Install with `pip`
 
-# Download Humble Bundle PDF/EPUB
+```bash
+pip install git+https://github.com/alaminopu/pdf_downloader.git
+```
 
-`docker-compose run download_humblebundle`
+Or install locally from a cloned repo:
+
+```bash
+git clone https://github.com/alaminopu/pdf_downloader.git
+cd pdf_downloader
+pip install .
+```
+
+### Run
+
+```bash
+pdf-downloader https://example.com/slides/
+```
+
+Downloaded files are saved to `./downloads` by default.
+
+---
+
+## Common Recipes
+
+```bash
+# Preview discovered files before downloading
+pdf-downloader https://example.com/slides/ --dry-run
+
+# Save to a specific directory
+pdf-downloader https://example.com/slides/ -o ./lecture-notes
+
+# Crawl subpages 1 level deep (same domain)
+pdf-downloader https://example.com/course/ --depth 1 -o ./course-pdfs
+
+# Download both PDFs and EPUBs
+pdf-downloader https://example.com/books/ --ext pdf,epub
+
+# Filter URLs with regex
+pdf-downloader https://example.com/docs/ --include 'chapter-\d+' --exclude 'draft'
+
+# Use a custom CSS selector (bypasses --ext; Scrapy ::attr(href) syntax also supported)
+pdf-downloader https://example.com/slides/ --selector 'table a[href$=".pdf"]'
+
+# Batch download from a list of URLs (one per line)
+pdf-downloader --from-file urls.txt -o ./batch-pdfs
+
+# Authenticated pages using headers or a browser cookies.txt file
+pdf-downloader https://portal.example.com/docs/ -H "Authorization: Bearer TOKEN"
+pdf-downloader https://portal.example.com/docs/ --cookies-file cookies.txt
+
+# Machine-readable JSON output for scripts
+pdf-downloader https://example.com/slides/ --json
+```
+
+---
+
+## Run with Docker
+
+No Python installation needed. Downloaded files are persisted to `./downloads` on your host:
+
+```bash
+# Using Docker Compose
+docker compose run --rm pdf-downloader https://example.com/slides/
+
+# Or plain Docker
+docker build -t pdf-downloader .
+mkdir -p downloads
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/downloads:/downloads" \
+  pdf-downloader https://example.com/slides/
+```
+
+---
+
+## CLI Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `URL [URL ...]` | — | One or more webpage or direct file URLs |
+| `-f, --from-file PATH` | — | Read URLs from a file (one per line, `#` comments ignored) |
+| `-o, --output DIR` | `./downloads` | Output directory (also configurable via `PDF_DOWNLOADER_OUTPUT`) |
+| `-e, --ext EXT` | `pdf` | Extensions to download, comma-separated or repeated (e.g. `pdf,epub`) |
+| `-s, --selector CSS` | auto | Custom CSS selector for extracting links (bypasses `--ext`) |
+| `-d, --depth N` | `0` | Recursive same-domain crawl depth |
+| `--max-pages N` | `100` | Maximum HTML pages to crawl when `--depth > 0` |
+| `--include REGEX` | — | Only download URLs matching pattern (case-insensitive) |
+| `--exclude REGEX` | — | Skip URLs matching pattern (case-insensitive) |
+| `-c, --concurrency N` | `5` | Number of concurrent downloads |
+| `--delay SEC` | `0` | Politeness delay in seconds between request starts |
+| `--timeout SEC` | `30` | HTTP request timeout |
+| `--retries N` | `3` | Retry attempts on transient network/5xx errors |
+| `--overwrite` | off | Overwrite existing files instead of skipping them |
+| `--no-verify-content` | off | Skip PDF header / HTML error-page validation |
+| `--insecure` | off | Disable TLS/SSL certificate verification |
+| `-H, --header "K: V"` | — | Custom HTTP header (repeatable; sent same-origin only) |
+| `--cookie "K=V"` | — | Custom cookie (repeatable; scoped to starting host) |
+| `--cookies-file PATH` | — | Load cookies from a Netscape `cookies.txt` file |
+| `--user-agent UA` | `pdf-downloader/...` | Custom `User-Agent` header |
+| `-n, --dry-run` | off | List discovered files without downloading |
+| `-q, --quiet` | off | Suppress progress bars and non-error output |
+| `--json` | off | Output structured JSON summary to stdout |
+| `-V, --version` | — | Show version and exit |
+
+---
+
+## Looking for the v1 Scrapy Spiders?
+
+In **v2.0.0**, `pdf-downloader` moved from Scrapy to a lightweight async CLI (`httpx` + `beautifulsoup4` + `rich`) so it installs quickly without C-extension build issues.
+
+- Modernized Scrapy & legacy Humble Bundle examples are kept in [`examples/`](./examples/).
+- The exact original v1.0.0 codebase is preserved in the [v1.0.0 release](https://github.com/alaminopu/pdf_downloader/releases/tag/v1.0.0).
+
+---
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+ruff check src tests examples
+pytest -v
+```
+
+## License
+
+[GPL-3.0](./LICENSE)

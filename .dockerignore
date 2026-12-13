@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+venv
+env
+downloads
+tests
+examples
+.pytest_cache
+.ruff_cache
+dist
+build
+*.egg-info
+**/__pycache__
+*.py[cod]
+*.part
+.DS_Store

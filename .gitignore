@@ -1,1 +1,28 @@
-*.pyc
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing & linting
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Downloaded files
+downloads/
+*.part
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
