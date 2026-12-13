@@ -1,0 +1,9 @@
+# Sample URL list for `pdf-downloader --from-file examples/urls.txt -o ./downloads`
+# Blank lines and lines starting with '#' are ignored.
+
+# Public government tax forms page
+https://www.irs.gov/forms-instructions
+
+# Direct arXiv paper PDFs
+https://arxiv.org/pdf/1706.03762
+https://arxiv.org/pdf/2303.08774

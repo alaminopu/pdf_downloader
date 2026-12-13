@@ -3,9 +3,9 @@
 Note: Humble Bundle's web pages have changed significantly since 2018 and rely heavily
 on client-side rendering / API endpoints. This script is kept for historical reference.
 
-For modern use, try the main CLI with `--ext pdf,epub` and `--cookies-file cookies.txt`:
+For modern use, try the main CLI with `--js`, `--ext pdf,epub`, and `--cookies-file cookies.txt`:
     pdf-downloader "https://www.humblebundle.com/downloads?key=YOUR_KEY" \\
-        --ext pdf,epub --cookies-file cookies.txt -o ./humble_books
+        --js --ext pdf,epub --cookies-file cookies.txt -o ./humble_books
 """
 
 import os
